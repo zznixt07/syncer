@@ -6,12 +6,15 @@ const { cleanupStaleRooms, createSyncServer, isPlaybackEnvelopeV2 } = require('.
 let syncServer
 let address
 const clients = []
+const runId = Date.now().toString(36)
+// Rooms outlive a run on a persistent server, so names must not repeat.
+const unique = (name) => `${name}-${runId}`
 
-const openClient = async () => {
+const openClient = async (options = { transports: ['websocket'] }) => {
 	const socket = connect(address, {
-		transports: ['websocket'],
 		forceNew: true,
 		reconnection: false,
+		...options,
 	})
 	clients.push(socket)
 	await new Promise((resolve, reject) => {
@@ -27,6 +30,24 @@ const emitAck = (socket, event, data) =>
 const once = (socket, event) =>
 	new Promise((resolve) => socket.once(event, resolve))
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const userCountReaches = (socket, userCount) => new Promise((resolve) => {
+	const listener = (event) => {
+		if (event.userCount !== userCount) return
+		socket.off('room_user_count', listener)
+		resolve(event)
+	}
+	socket.on('room_user_count', listener)
+})
+
+const upgraded = (socket) => socket.io.engine.transport.name === 'websocket'
+	? Promise.resolve()
+	: new Promise((resolve) => socket.io.engine.once('upgrade', resolve))
+
+const listRoomNames = async (socket) =>
+	(await new Promise((resolve) => socket.emit('list_rooms', resolve))).data.rooms
+
 const envelope = (overrides = {}) => ({
 	version: 2,
 	capturedAtMs: 1000,
@@ -38,6 +59,10 @@ const envelope = (overrides = {}) => ({
 })
 
 before(async () => {
+	if (process.env.SYNCER_URL) {
+		address = process.env.SYNCER_URL
+		return
+	}
 	syncServer = createSyncServer()
 	await new Promise((resolve) => syncServer.httpServer.listen(0, '127.0.0.1', resolve))
 	const port = syncServer.httpServer.address().port
@@ -46,7 +71,7 @@ before(async () => {
 
 after(async () => {
 	clients.forEach((socket) => socket.disconnect())
-	await new Promise((resolve) => syncServer.io.close(resolve))
+	if (syncServer) await new Promise((resolve) => syncServer.io.close(resolve))
 })
 
 test('validates all required protocol-v2 sections', () => {
@@ -62,8 +87,9 @@ test('seeds stream and playback replay from a browser host create snapshot', asy
 		capturedAtMs: 1500,
 		media: { canonicalId: 'youtube:seed', url: 'https://www.youtube.com/watch?v=seed', isLive: false },
 	})
+	const roomName = unique('seeded-room')
 	const created = await emitAck(host, 'create_room', {
-		roomName: 'seeded-room',
+		roomName,
 		data: { ...initial, ownerToken: 'stale-presented-token' },
 	})
 	assert.equal(created.success, true)
@@ -72,7 +98,7 @@ test('seeds stream and playback replay from a browser host create snapshot', asy
 	const order = []
 	guest.on('stream_change', (event) => order.push(['stream', event]))
 	guest.on('media_event', (event) => order.push(['media', event]))
-	await emitAck(guest, 'join_room', { roomName: 'seeded-room', data: {} })
+	await emitAck(guest, 'join_room', { roomName, data: {} })
 	await new Promise((resolve) => setTimeout(resolve, 30))
 
 	assert.deepEqual(order.map(([kind]) => kind), ['stream', 'media'])
@@ -84,29 +110,40 @@ test('seeds stream and playback replay from a browser host create snapshot', asy
 
 test('rejects legacy flat payloads without assigning sequence or storing snapshots', async () => {
 	const host = await openClient()
-	const created = await emitAck(host, 'create_room', { roomName: 'legacy', data: {} })
+	const roomName = unique('legacy')
+	const created = await emitAck(host, 'create_room', { roomName, data: {} })
 	assert.equal(created.success, true)
 
 	const firstGuest = await openClient()
-	await emitAck(firstGuest, 'join_room', { roomName: 'legacy', data: {} })
+	await emitAck(firstGuest, 'join_room', { roomName, data: {} })
 	let received = false
 	firstGuest.once('media_event', () => { received = true })
 	host.emit('media_event', {
-		roomName: 'legacy',
+		roomName,
 		data: { timestamp: 12.5, tms: 1000, mediaState: 'play', playbackRate: 1 },
 	})
-	await new Promise((resolve) => setTimeout(resolve, 30))
+	await sleep(30)
 	assert.equal(received, false)
-	assert.equal(syncServer.rooms.get('legacy').latestMediaEvent, null)
-	assert.equal(syncServer.rooms.get('legacy').nextSequence, 1)
+
+	const lateGuest = await openClient()
+	let replayed = false
+	lateGuest.on('media_event', () => { replayed = true })
+	await emitAck(lateGuest, 'join_room', { roomName, data: {} })
+	await sleep(30)
+	assert.equal(replayed, false, 'a rejected payload must not be stored for replay')
+
+	const relayed = once(firstGuest, 'media_event')
+	host.emit('media_event', { roomName, data: envelope() })
+	assert.equal((await relayed).data.sequence, 1, 'a rejected payload must not consume a sequence')
 })
 
 test('preserves v2 fields, assigns sequence, and replays stream before playback', async () => {
 	const host = await openClient()
-	await emitAck(host, 'create_room', { roomName: 'v2-room', data: {} })
+	const roomName = unique('v2-room')
+	await emitAck(host, 'create_room', { roomName, data: {} })
 
 	host.emit('stream_change', {
-		roomName: 'v2-room',
+		roomName,
 		data: envelope({
 			sequence: 999,
 			capturedAtMs: 2000,
@@ -117,7 +154,7 @@ test('preserves v2 fields, assigns sequence, and replays stream before playback'
 		}),
 	})
 	host.emit('media_event', {
-		roomName: 'v2-room',
+		roomName,
 		data: envelope({
 			capturedAtMs: 2100,
 			source: { platform: 'android', adapter: 'media-session' },
@@ -131,7 +168,7 @@ test('preserves v2 fields, assigns sequence, and replays stream before playback'
 	const order = []
 	guest.on('stream_change', (event) => order.push(['stream', event]))
 	guest.on('media_event', (event) => order.push(['media', event]))
-	await emitAck(guest, 'join_room', { roomName: 'v2-room', data: {} })
+	await emitAck(guest, 'join_room', { roomName, data: {} })
 	await new Promise((resolve) => setTimeout(resolve, 30))
 	assert.deepEqual(order.map(([kind]) => kind), ['stream', 'media'])
 	assert.equal(order[0][1].data.sequence, 1)
@@ -151,42 +188,50 @@ test('removes only rooms whose disconnected owner is stale', () => {
 
 test('rejects guest playback events and supports owner token reclaim', async () => {
 	const host = await openClient()
-	const created = await emitAck(host, 'create_room', { roomName: 'owned', data: {} })
+	const roomName = unique('owned')
+	const created = await emitAck(host, 'create_room', { roomName, data: {} })
 	const token = created.data.ownerToken
 	const guest = await openClient()
-	await emitAck(guest, 'join_room', { roomName: 'owned', data: {} })
+	await emitAck(guest, 'join_room', { roomName, data: {} })
 
+	let hostReceived = false
+	host.once('media_event', () => { hostReceived = true })
 	guest.emit('media_event', {
-		roomName: 'owned',
+		roomName,
 		data: envelope({ playback: { state: 'play', positionMs: 99_000, rate: 1 } }),
 	})
-	await new Promise((resolve) => setTimeout(resolve, 20))
-	assert.equal(syncServer.rooms.get('owned').latestMediaEvent, null)
+	await sleep(20)
+	assert.equal(hostReceived, false)
 
-	await emitAck(host, 'leave_room', { roomName: 'owned' })
+	await emitAck(host, 'leave_room', { roomName })
 	const reclaimed = await emitAck(host, 'join_room', {
-		roomName: 'owned',
+		roomName,
 		data: { ownerToken: token },
 	})
 	assert.equal(reclaimed.success, true)
 	assert.equal(reclaimed.data.isOwner, true)
-	assert.equal(syncServer.rooms.get('owned').id, host.id)
+	const relayed = once(guest, 'media_event')
+	host.emit('media_event', { roomName, data: envelope() })
+	assert.equal((await relayed).data.sequence, 1, 'the reclaimed host publishes as owner')
 })
 
 test('leaves a whitespace-padded room and can join another room afterward', async () => {
 	const firstHost = await openClient()
 	const secondHost = await openClient()
-	const createdFirst = await emitAck(firstHost, 'create_room', { roomName: '  padded-room  ', data: {} })
-	const createdSecond = await emitAck(secondHost, 'create_room', { roomName: 'next-room', data: {} })
+	const paddedRoom = unique('padded-room')
+	const nextRoom = unique('next-room')
+	const createdFirst = await emitAck(firstHost, 'create_room', { roomName: `  ${paddedRoom}  `, data: {} })
+	const createdSecond = await emitAck(secondHost, 'create_room', { roomName: nextRoom, data: {} })
 	assert.equal(createdFirst.success, true)
 	assert.equal(createdSecond.success, true)
-	assert.equal(syncServer.rooms.has('padded-room'), true)
-	assert.equal(syncServer.rooms.has('  padded-room  '), false)
+	const listed = await listRoomNames(firstHost)
+	assert.equal(listed.includes(paddedRoom), true)
+	assert.equal(listed.includes(`  ${paddedRoom}  `), false)
 
-	const left = await emitAck(firstHost, 'leave_room', { roomName: '  padded-room  ' })
+	const left = await emitAck(firstHost, 'leave_room', { roomName: `  ${paddedRoom}  ` })
 	assert.equal(left.success, true)
 
-	const joined = await emitAck(firstHost, 'join_room', { roomName: 'next-room', data: {} })
+	const joined = await emitAck(firstHost, 'join_room', { roomName: nextRoom, data: {} })
 	assert.equal(joined.success, true)
 })
 
@@ -226,12 +271,13 @@ test('survives malformed packets from a hostile client', async () => {
 
 	// The point of all of the above: the server is still serving everyone else.
 	const host = await openClient()
-	const created = await emitAck(host, 'create_room', { roomName: 'still-alive', data: {} })
+	const roomName = unique('still-alive')
+	const created = await emitAck(host, 'create_room', { roomName, data: {} })
 	assert.equal(created.success, true)
 	const guest = await openClient()
-	await emitAck(guest, 'join_room', { roomName: 'still-alive', data: {} })
+	await emitAck(guest, 'join_room', { roomName, data: {} })
 	const relayed = once(guest, 'media_event')
-	host.emit('media_event', { roomName: 'still-alive', data: envelope({ capturedAtMs: 4000 }) })
+	host.emit('media_event', { roomName, data: envelope({ capturedAtMs: 4000 }) })
 	assert.equal((await relayed).data.playback.positionMs, 12_500)
 })
 
@@ -239,6 +285,79 @@ test('lists public rooms with live user counts', async () => {
 	const client = await openClient()
 	const result = await new Promise((resolve) => client.emit('list_rooms', resolve))
 	assert.equal(result.success, true)
-	assert.ok(result.data.rooms.includes('legacy'))
-	assert.ok(result.data.roomUserCounts.some((room) => room.roomName === 'v2-room'))
+	assert.ok(result.data.rooms.includes(unique('legacy')))
+	assert.ok(result.data.roomUserCounts.some((room) => room.roomName === unique('v2-room')))
+})
+
+test('serves default-transport clients across the polling to websocket upgrade', async () => {
+	const host = await openClient({})
+	const guest = await openClient({})
+	const roomName = unique('upgrade-room')
+	const created = await emitAck(host, 'create_room', { roomName, data: {} })
+	assert.equal(created.success, true)
+	await Promise.all([upgraded(host), upgraded(guest)])
+	assert.equal(host.io.engine.transport.name, 'websocket')
+
+	const joined = await emitAck(guest, 'join_room', { roomName, data: {} })
+	assert.equal(joined.data.userCount, 2)
+	const relayed = once(guest, 'media_event')
+	host.emit('media_event', { roomName, data: envelope() })
+	assert.equal((await relayed).data.sequence, 1)
+})
+
+test('serves polling-only clients end to end', async () => {
+	const host = await openClient({ transports: ['polling'], upgrade: false })
+	const guest = await openClient({ transports: ['polling'], upgrade: false })
+	const roomName = unique('polling-room')
+	const created = await emitAck(host, 'create_room', { roomName, data: {} })
+	assert.equal(created.success, true)
+
+	const hostSeesGuest = userCountReaches(host, 2)
+	const joined = await emitAck(guest, 'join_room', { roomName, data: {} })
+	assert.equal(joined.data.userCount, 2)
+	await hostSeesGuest
+
+	const relayed = once(guest, 'media_event')
+	host.emit('media_event', { roomName, data: envelope() })
+	assert.equal((await relayed).data.sequence, 1)
+	const { serverTime } = await emitAck(guest, 'time_sync', {})
+	assert.ok(Number.isFinite(serverTime))
+	assert.equal(host.io.engine.transport.name, 'polling')
+	assert.equal(guest.io.engine.transport.name, 'polling')
+})
+
+test('answers engine.io handshakes, preflights and bad requests like socket.io', async () => {
+	const endpoint = `${address}/socket.io/?EIO=4&transport=polling`
+	const preflight = await fetch(endpoint, {
+		method: 'OPTIONS',
+		headers: {
+			Origin: 'https://example.test',
+			'Access-Control-Request-Method': 'POST',
+			'Access-Control-Request-Headers': 'content-type',
+		},
+	})
+	assert.equal(preflight.status, 204)
+	assert.equal(preflight.headers.get('access-control-allow-origin'), '*')
+	assert.equal(preflight.headers.get('access-control-allow-headers'), 'content-type')
+
+	const handshake = await fetch(endpoint, { headers: { Origin: 'https://example.test' } })
+	assert.equal(handshake.status, 200)
+	assert.equal(handshake.headers.get('access-control-allow-origin'), '*')
+	const open = await handshake.text()
+	assert.equal(open[0], '0')
+	const { sid, ...settings } = JSON.parse(open.slice(1))
+	assert.equal(typeof sid, 'string')
+	assert.deepEqual(settings, { upgrades: ['websocket'], pingInterval: 25000, pingTimeout: 20000, maxPayload: 1000000 })
+
+	const closed = await fetch(`${endpoint}&sid=${sid}`, { method: 'POST', body: '1' })
+	assert.equal(await closed.text(), 'ok')
+
+	const oldProtocol = await fetch(`${address}/socket.io/?EIO=3&transport=polling`)
+	assert.equal(oldProtocol.status, 400)
+	assert.deepEqual(await oldProtocol.json(), { code: 5, message: 'Unsupported protocol version' })
+	const unknownSession = await fetch(`${endpoint}&sid=${sid}`)
+	assert.equal(unknownSession.status, 400)
+	assert.deepEqual(await unknownSession.json(), { code: 1, message: 'Session ID unknown' })
+	const unknownTransport = await fetch(`${address}/socket.io/?EIO=4&transport=carrier-pigeon`)
+	assert.deepEqual(await unknownTransport.json(), { code: 0, message: 'Transport unknown' })
 })
