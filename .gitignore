@@ -101,3 +101,4 @@ dist
 
 # Claude Code local notes (private deployment details)
 CLAUDE.local.md
+.wrangler

@@ -34,13 +34,13 @@ export interface SyncIo {
 }
 
 // What the room handlers need from the host that a Socket.IO-shaped API does
-// not offer portably.
+// not offer portably. Called detached, so implementations must not rely on `this`.
 export interface SyncRuntime {
-	getRoomUserCount(roomName: string): number
+	getRoomUserCount: (roomName: string) => number
 	// Every socket is in a room named after itself, so >1 means it has joined
 	// something. Zero for a socket that is mid-disconnect.
-	roomCountFor(socketId: string): number
-	createOwnerToken(): string
+	roomCountFor: (socketId: string) => number
+	createOwnerToken: () => string
 }
 
 const MAX_ROOM_AGE_MS = 86400 * 3 * 1000

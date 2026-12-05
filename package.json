@@ -8,7 +8,11 @@
     "dev": "npx nodemon --ext ts,json --ignore dist/ --exec \"node --inspect --require ts-node/register --require dotenv/config index.ts\"",
     "build": "tsc",
     "prd": "npm run build && node dist/index.js",
-    "heroku_prd": "npm install --production=false && npm run prd"
+    "heroku_prd": "npm install --production=false && npm run prd",
+    "cf:dev": "wrangler dev",
+    "cf:deploy": "tsc -p worker && wrangler deploy",
+    "cf:typecheck": "tsc -p worker",
+    "cf:test": "node -e \"process.env.SYNCER_URL || (console.error('Set SYNCER_URL, e.g. http://127.0.0.1:8787'), process.exit(1))\" && npm test"
   },
   "repository": {
     "type": "git",
@@ -21,11 +25,13 @@
   },
   "homepage": "https://github.com/zznixt07/syncer#readme",
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
     "@types/express": "^4.17.13",
     "nodemon": "^2.0.19",
     "socket.io-client": "^4.8.3",
     "ts-node": "^10.9.1",
-    "typescript": "^4.7.4"
+    "typescript": "^4.7.4",
+    "wrangler": "^4.171.0"
   },
   "dependencies": {
     "dotenv": "^16.0.1",
