@@ -1,5 +1,5 @@
 import type { SyncEmitter, SyncIo, SyncRuntime, SyncSocket } from '../sync'
-import { EngineListener, EngineSession, generateId } from './engine'
+import { EngineListener, EngineSession, generateId, SocketState } from './engine'
 
 const CONNECT_TIMEOUT_MS = 45_000
 
@@ -67,11 +67,10 @@ const encodeEvent = (event: string, args: unknown[]) =>
 type Listener = (...args: any[]) => void
 
 class Socket implements SyncSocket {
-	readonly id = generateId()
 	readonly rooms = new Set<string>()
 	private readonly listeners = new Map<string, Listener[]>()
 
-	constructor(private readonly server: SocketServer, readonly session: EngineSession) {}
+	constructor(private readonly server: SocketServer, readonly session: EngineSession, readonly id: string) {}
 
 	on(event: string, listener: Listener) {
 		this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener])
@@ -97,12 +96,14 @@ class Socket implements SyncSocket {
 	dispatch([event, ...args]: unknown[], ackId?: number) {
 		if (ackId !== undefined) args.push(this.ack(ackId))
 		this.fire(String(event), args)
+		this.server.onHandled()
 	}
 
 	close(reason: string) {
 		this.fire('disconnecting', [reason])
 		for (const roomName of [...this.rooms]) this.leave(roomName)
 		this.server.forget(this)
+		this.server.onHandled()
 	}
 
 	private fire(event: string, args: unknown[]) {
@@ -121,16 +122,24 @@ class Socket implements SyncSocket {
 
 // The socket.io Client for one engine session: namespace "/" only.
 class Client implements EngineListener {
-	private socket: Socket | null = null
-	private readonly connectTimer = setTimeout(() => {
-		if (!this.socket) this.session.close('forced close')
-	}, CONNECT_TIMEOUT_MS)
+	private socket: Socket | null
+	private readonly connectTimer: ReturnType<typeof setTimeout> | null
 
 	constructor(
 		private readonly server: SocketServer,
 		private readonly session: EngineSession,
 		private readonly onClosed: () => void,
-	) {}
+		restored: SocketState | null,
+	) {
+		this.socket = restored && server.restore(session, restored)
+		this.connectTimer = this.socket ? null : setTimeout(() => {
+			if (!this.socket) this.session.close('forced close')
+		}, CONNECT_TIMEOUT_MS)
+	}
+
+	state(): SocketState | null {
+		return this.socket && { id: this.socket.id, rooms: [...this.socket.rooms] }
+	}
 
 	onMessage(data: string) {
 		const packet = decodePacket(data)
@@ -173,6 +182,10 @@ export class SocketServer implements SyncIo, SyncRuntime {
 	private readonly sockets = new Map<string, Socket>()
 	private readonly members = new Map<string, Set<Socket>>()
 
+	// Called after the room handlers ran for a packet or a disconnect: the only
+	// moments the rooms they share can have changed.
+	constructor(readonly onHandled: () => void) {}
+
 	on(_event: 'connection', listener: (socket: SyncSocket) => void) {
 		this.connectionListeners.push(listener)
 	}
@@ -188,15 +201,27 @@ export class SocketServer implements SyncIo, SyncRuntime {
 	createOwnerToken = () =>
 		Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
 
-	createClient(session: EngineSession, onClosed: () => void): EngineListener {
-		return new Client(this, session, onClosed)
+	has(socketId: string) {
+		return this.sockets.has(socketId)
+	}
+
+	createClient(session: EngineSession, onClosed: () => void, restored: SocketState | null): EngineListener {
+		return new Client(this, session, onClosed, restored)
 	}
 
 	connect(session: EngineSession) {
-		const socket = new Socket(this, session)
-		this.sockets.set(socket.id, socket)
+		const socket = this.restore(session, { id: generateId(), rooms: [] })
 		socket.join(socket.id)
 		session.send(encodeMessage({ type: PacketType.CONNECT, nsp: '/', data: { sid: socket.id } }))
+		return socket
+	}
+
+	// Also rebuilds a socket from a hibernated websocket: same id and rooms,
+	// and no CONNECT packet, since the client already has one.
+	restore(session: EngineSession, { id, rooms }: SocketState) {
+		const socket = new Socket(this, session, id)
+		this.sockets.set(id, socket)
+		for (const roomName of rooms) socket.join(roomName)
 		for (const listener of this.connectionListeners) listener(socket)
 		return socket
 	}
