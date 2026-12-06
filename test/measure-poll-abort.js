@@ -1,7 +1,7 @@
 // Measures how long the server takes to notice a polling client that vanishes
 // while its GET is held: a guest in the same room watches room_user_count.
 // Usage: node test/measure-poll-abort.js http://127.0.0.1:8787
-const http = require('node:http')
+const http = require((process.argv[2] || process.env.SYNCER_URL || '').startsWith('https') ? 'node:https' : 'node:http')
 const { io: connect } = require('socket.io-client')
 
 const address = process.argv[2] || process.env.SYNCER_URL
